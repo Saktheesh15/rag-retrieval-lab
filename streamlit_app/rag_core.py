@@ -200,8 +200,13 @@ def semantic_search(state: "Engine", query: str, k: int = 8, chunk_type: str | N
     if min_warranty is not None:
         mask &= (_metadata_array(state.chunks, "warranty_months") >= min_warranty)
 
-    scores = np.where(mask, scores, -np.inf)
-    top = np.argsort(-scores)[:k]
+    matched = np.flatnonzero(mask)
+    if not len(matched):
+        return pd.DataFrame(columns=[
+            "doc_id", "score", "chunk_type", "text", "category",
+            "product_id", "title", "price_inr",
+        ])
+    top = matched[np.argsort(-scores[matched])[:k]]
 
     out = state.chunks.iloc[top][["doc_id", "chunk_type", "text", "category"]].copy()
     out.insert(1, "score", np.round(scores[top], 4))
