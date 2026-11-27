@@ -1,7 +1,6 @@
 import time
 
 import matplotlib.pyplot as plt
-import pandas as pd
 import streamlit as st
 
 import charts
@@ -37,6 +36,19 @@ def _run(engine, query, k, category, max_price, chunk_type):
 
 def render() -> None:
     engine = ui.get_engine()
+    if not engine.embedding_available:
+        ui.page_header(
+            "Semantic retrieval is unavailable",
+            "Dense search needs the local embedding model. Other retrieval methods remain "
+            "available without it.",
+            tag="Dense",
+        )
+        st.warning(engine.embedding_error or "The embedding model could not be loaded.")
+        st.info(
+            "Start the app with the model available locally, or unset RAG_OFFLINE to let "
+            "the model loader use its configured download behavior."
+        )
+        return
     model_dim = engine.chunk_vecs.shape[1]
 
     ui.page_header(

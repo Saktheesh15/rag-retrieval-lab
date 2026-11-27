@@ -17,6 +17,9 @@ PRESETS = [
 
 def render() -> None:
     engine = ui.get_engine()
+    methods = ["sparse", "graph", "hybrid"]
+    if engine.embedding_available:
+        methods.insert(0, "semantic")
 
     ui.page_header(
         "Hybrid retrieval: fuse ranks, then route",
@@ -29,10 +32,16 @@ def render() -> None:
     with left:
         query = ui.query_input("hyb", PRESETS, PRESETS[3])
         plan = rc.route_plan(query)
+        displayed_weights = {
+            name: weight for name, weight in plan["weights"].items()
+            if name != "dense" or engine.embedding_available
+        }
         badges = "".join(
             f'<span class="lab-badge lab-badge-{name}">{name} ×{weight:.1f}</span>'
-            for name, weight in plan["weights"].items()
+            for name, weight in displayed_weights.items()
         )
+        if not engine.embedding_available:
+            badges += '<span class="lab-badge">dense unavailable</span>'
         st.markdown(f'<div style="margin-bottom:.4rem">{badges}</div>', unsafe_allow_html=True)
         st.markdown(
             '<div class="lab-callout lab-callout-info"><div class="lab-callout-title">'
@@ -45,17 +54,15 @@ def render() -> None:
         weights = None
         with st.expander("Override the RRF weights", expanded=False):
             override = st.toggle("Use manual weights", value=False, key="hyb_override")
-            weight_cols = st.columns(4)
-            manual = {
-                "dense": weight_cols[0].slider("dense", 0.0, 2.0, float(plan["weights"]["dense"]), 0.1,
-                                               key="w_dense"),
-                "sparse": weight_cols[1].slider("sparse", 0.0, 2.0, float(plan["weights"]["sparse"]), 0.1,
-                                                key="w_sparse"),
-                "graph": weight_cols[2].slider("graph", 0.0, 2.0, float(plan["weights"]["graph"]), 0.1,
-                                               key="w_graph"),
-                "policy": weight_cols[3].slider("policy", 0.0, 2.0, float(plan["weights"]["policy"]), 0.1,
-                                                key="w_policy"),
-            }
+            weight_names = (["dense"] if engine.embedding_available else []) + [
+                "sparse", "graph", "policy",
+            ]
+            weight_cols = st.columns(len(weight_names))
+            manual = {}
+            for column, name in zip(weight_cols, weight_names):
+                manual[name] = column.slider(
+                    name, 0.0, 2.0, float(plan["weights"][name]), 0.1, key=f"w_{name}"
+                )
             if override:
                 weights = manual
 
@@ -74,22 +81,18 @@ def render() -> None:
                 ), axis=1)
             ui.results_table(display, score_column="rrf_score",
                              caption="RRF score = Σ weight / (60 + rank). The right column shows which list found each hit.")
-            st.dataframe(
-                display[["doc_id", "found by", "rank_dense", "rank_sparse"]
-                        + (["rank_graph"] if "rank_graph" in display else [])
-                        + (["rank_policy"] if "rank_policy" in display else [])],
-                hide_index=True, use_container_width=True,
-            )
+            st.dataframe(display[["doc_id", "found by"] + rank_columns],
+                         hide_index=True, use_container_width=True)
         else:
             st.warning("Nothing retrieved.")
     with right:
         ui.note_card("fusion")
 
-    ui.divider("Same query, four retrievers")
+    ui.divider("Same query, available retrievers")
 
     comparison_rows = []
     per_method = {}
-    for method in ("semantic", "sparse", "graph", "hybrid"):
+    for method in methods:
         started = time.perf_counter()
         frame = rc.search(engine, method, query, k=3)
         ms = (time.perf_counter() - started) * 1000
@@ -106,11 +109,11 @@ def render() -> None:
         st.dataframe(pd.DataFrame(comparison_rows), hide_index=True, use_container_width=True,
                      column_config={"latency_ms": st.column_config.NumberColumn("ms", format="%.1f")})
         ui.latency_chips({method: row["latency_ms"] for method, row in
-                          zip(["semantic", "sparse", "graph", "hybrid"], comparison_rows)})
+                          zip(methods, comparison_rows)})
 
         selected_method = st.radio(
             "Inspect one retriever's full result",
-            ["semantic", "sparse", "graph", "hybrid"],
+            methods,
             horizontal=True, key="hyb_method",
         )
         frame = per_method[selected_method]
@@ -134,7 +137,7 @@ def render() -> None:
     with disagree_left:
         probe = "Sony WH-1000XM4 headphones"
         rows = []
-        for method in ("semantic", "sparse", "hybrid"):
+        for method in [name for name in methods if name in {"semantic", "sparse", "hybrid"}]:
             frame = rc.search(engine, method, probe, k=1)
             rows.append({
                 "retriever": rc.RETRIEVER_LABELS[method],

@@ -33,6 +33,8 @@ from sections import (  # noqa: E402
     s07_evaluation,
     s08_grounding,
     s09_playground,
+    s10_corpus,
+    s11_backup,
 )
 
 st.set_page_config(
@@ -67,6 +69,11 @@ with st.sidebar:
         f"{stats['products']} products · {stats['chunks']} chunks · "
         f"{stats['graph_edges']:,} edges"
     )
+    if not stats["dense_available"]:
+        st.warning(
+            "Dense embeddings are unavailable. Semantic search is disabled; sparse, "
+            "graph, hybrid, and local-corpus search remain available."
+        )
     st.divider()
     st.radio("Theme", ["Light", "Dark"], key="theme", horizontal=True)
     st.caption("Styles the lab shell. Streamlit's own menu can theme native widgets.")
@@ -101,6 +108,8 @@ pages = [
     st.Page(s07_evaluation.render, title="Evaluation", icon="📊", url_path="evaluation"),
     st.Page(s08_grounding.render, title="Grounded answers", icon="✅", url_path="grounding"),
     st.Page(s09_playground.render, title="Playground", icon="🎛️", url_path="playground"),
+    st.Page(s10_corpus.render, title="Local corpus", icon="📁", url_path="local-corpus"),
+    st.Page(s11_backup.render, title="Backup & restore", icon="💾", url_path="backup"),
 ]
 
 navigation = st.navigation(pages, position="sidebar")

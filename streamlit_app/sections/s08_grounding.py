@@ -59,6 +59,11 @@ def render() -> None:
         "When the evidence is missing, the system refuses instead of inventing.",
         tag="Grounding",
     )
+    if not engine.embedding_available:
+        st.caption(
+            "Dense similarity is unavailable; grounded sentence ranking uses local lexical "
+            "and attribute matching. Citations and verification remain enabled."
+        )
 
     left, right = ui.demo_panel()
     with left:

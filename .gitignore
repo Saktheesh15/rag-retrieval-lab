@@ -12,6 +12,8 @@ __pycache__/
 chroma_store/
 data/chunk_embeddings.npy
 data/chunk_embeddings.sha1
+data/rag_lab_local.sqlite3
+data/rag_lab_local.sqlite3-*
 
 # Local secrets and exports
 .streamlit/secrets.toml

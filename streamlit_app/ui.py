@@ -13,7 +13,7 @@ import rag_core as rc
 ASSETS = Path(__file__).parent / "assets"
 
 
-@st.cache_resource(show_spinner="Loading catalogue, embeddings, BM25 index and graph…")
+@st.cache_resource(show_spinner="Loading the catalogue and local retrieval indexes…")
 def get_engine() -> rc.Engine:
     return rc.Engine()
 

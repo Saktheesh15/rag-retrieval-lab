@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -20,6 +21,8 @@ from typing import Iterable
 import networkx as nx
 import numpy as np
 import pandas as pd
+
+from local_store import LocalStore
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -134,6 +137,37 @@ def build_chunks(products: pd.DataFrame, reviews: pd.DataFrame, policies: pd.Dat
     return chunks
 
 
+def build_sliding_chunks(chunks: pd.DataFrame, chunk_size: int, overlap: int) -> pd.DataFrame:
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be greater than zero")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap must be between zero and chunk_size - 1")
+
+    step = chunk_size - overlap
+    rows = []
+    for _, row in chunks.iterrows():
+        words = str(row["text"]).split()
+        for index, start in enumerate(range(0, len(words), step), start=1):
+            segment = words[start:start + chunk_size]
+            if not segment:
+                break
+            rows.append({
+                "doc_id": f"{row['doc_id']}:window-{index}",
+                "source_doc_id": row["doc_id"],
+                "chunk_type": row["chunk_type"],
+                "text": " ".join(segment),
+                "metadata": row["metadata"],
+                "category": row["category"],
+                "price_inr": row.get("price_inr", 0),
+            })
+            if start + chunk_size >= len(words):
+                break
+
+    return pd.DataFrame(rows, columns=[
+        "doc_id", "source_doc_id", "chunk_type", "text", "metadata", "category", "price_inr",
+    ])
+
+
 # ---------------------------------------------------------------------------
 # Embeddings
 # ---------------------------------------------------------------------------
@@ -156,6 +190,10 @@ def embed_texts(texts: Iterable[str]) -> np.ndarray:
                      normalize_embeddings=True, show_progress_bar=False),
         dtype=np.float32,
     )
+
+
+def embeddings_disabled_by_environment() -> bool:
+    return os.environ.get("RAG_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def corpus_hash(chunks: pd.DataFrame) -> str:
@@ -185,6 +223,8 @@ def _metadata_array(chunks: pd.DataFrame, field: str) -> np.ndarray:
 def semantic_search(state: "Engine", query: str, k: int = 8, chunk_type: str | None = None,
                     category: str | None = None, min_price: float | None = None,
                     max_price: float | None = None, min_warranty: float | None = None) -> pd.DataFrame:
+    if not state.embedding_available:
+        raise RuntimeError(state.embedding_error or "Dense retrieval is unavailable.")
     query_vec = embed_texts([query])[0]
     scores = state.chunk_vecs @ query_vec
 
@@ -361,6 +401,66 @@ def build_graph(products: pd.DataFrame, policies: pd.DataFrame, relations: pd.Da
     return graph
 
 
+RELATION_ENDPOINT_KINDS = {
+    "COMPATIBLE_WITH": ("product", "product"),
+    "SUCCESSOR_OF": ("product", "product"),
+    "SHARES_MOUNT_WITH": ("product", "product"),
+    "IN_CATEGORY": ("product", "category"),
+    "MANUFACTURED_BY": ("product", "brand"),
+    "GOVERNED_BY": ("category", "policy"),
+    "SUPPLIED_BY": ("brand", "supplier"),
+}
+
+
+def validate_graph_relation(graph: nx.MultiDiGraph, source: str, target: str,
+                            relation: str) -> str | None:
+    expected_kinds = RELATION_ENDPOINT_KINDS.get(relation)
+    if expected_kinds is None:
+        return f"Unsupported relation type: {relation}"
+    if source == target:
+        return "A relation cannot connect a node to itself."
+    if source not in graph or target not in graph:
+        return "Both endpoints must be existing graph nodes."
+    actual_kinds = (graph.nodes[source].get("kind"), graph.nodes[target].get("kind"))
+    if actual_kinds != expected_kinds:
+        return (f"{relation} requires {expected_kinds[0]} → {expected_kinds[1]} "
+                f"endpoints, received {actual_kinds[0]} → {actual_kinds[1]}.")
+    duplicate = graph.has_edge(source, target, key=relation)
+    if relation in {"COMPATIBLE_WITH", "SHARES_MOUNT_WITH"}:
+        duplicate = duplicate or graph.has_edge(target, source, key=relation)
+    if duplicate:
+        return "That relation already exists."
+    if relation == "SUCCESSOR_OF":
+        successor_graph = nx.DiGraph()
+        successor_graph.add_nodes_from(graph.nodes)
+        successor_graph.add_edges_from(
+            (left, right)
+            for left, right, data in graph.edges(data=True)
+            if data.get("relation") == "SUCCESSOR_OF"
+        )
+        if nx.has_path(successor_graph, target, source):
+            return "That relation would create a successor cycle."
+    return None
+
+
+def add_custom_relation(state: "Engine", source: str, target: str,
+                        relation: str, weight: float = 1.0) -> None:
+    error = validate_graph_relation(state.graph, source, target, relation)
+    if error:
+        raise ValueError(error)
+    state.store.save_custom_relation(source, target, relation, weight)
+    state.graph.add_edge(source, target, key=relation, relation=relation,
+                         weight=float(weight), custom=True)
+
+
+def delete_custom_relation(state: "Engine", source: str, target: str, relation: str) -> None:
+    edge = state.graph.get_edge_data(source, target, key=relation)
+    if edge is None or not edge.get("custom"):
+        raise ValueError("Only locally added relations can be removed here.")
+    state.store.delete_custom_relation(source, target, relation)
+    state.graph.remove_edge(source, target, key=relation)
+
+
 def neighbours(graph: nx.MultiDiGraph, node: str, relation: str | None = None,
                direction: str = "out") -> list[str]:
     found = []
@@ -407,6 +507,9 @@ def link_entities(state: "Engine", query: str) -> list[tuple[str, str, int]]:
     for node, value in state.category_lookup:
         if len(value) >= 4 and value in squeezed:
             hits[node] = max(hits.get(node, 0), len(value))
+    for node, value in state.supplier_lookup:
+        if len(value) >= 3 and value in squeezed:
+            hits[node] = max(hits.get(node, 0), len(value))
     ordered = sorted(hits.items(), key=lambda item: -item[1])
     return [(node, state.graph.nodes[node]["kind"], score) for node, score in ordered]
 
@@ -419,6 +522,9 @@ RELATIONAL_PATTERNS = {
     "compatibility": ["compatib", "work with", "works with", "accessor", "what works",
                       "fit for", "charger for", "which charger"],
     "policy": ["policy", "policies", "applies", "governed", "terms and conditions"],
+    "manufacturer": ["manufactured by", "made by", "who makes", "manufacturer", "brand"],
+    "supplier": ["supplier", "supplied by", "provided by"],
+    "category": ["products in", "belong to", "category"],
 }
 POLICY_PATTERNS = ["return", "refund", "warranty", "policy", "emi", "shipping", "delivery",
                    "installation", "cancel", "exchange", "gst", "invoice", "cod",
@@ -439,6 +545,8 @@ def is_policy_query(query: str) -> bool:
 
 
 def dense_rank_ids(state: "Engine", query: str, k: int = 50, product_only: bool | None = None) -> list[str]:
+    if not state.embedding_available:
+        return []
     if product_only is None:
         product_only = not is_policy_query(query)
     frame = semantic_search(state, query, k=k * 3 if product_only else k)
@@ -464,7 +572,9 @@ def graph_rank_ids(state: "Engine", query: str, k: int = 25) -> list[str]:
     graph = state.graph
     seeds = link_entities(state, query)
     product_seeds = [node for node, kind, _ in seeds if kind == "product"][:2]
+    brand_seeds = [node for node, kind, _ in seeds if kind == "brand"][:2]
     category_seeds = [node for node, kind, _ in seeds if kind == "category"][:2]
+    supplier_seeds = [node for node, kind, _ in seeds if kind == "supplier"][:2]
 
     doc_ids: list[str] = []
     if intent == "successor":
@@ -479,14 +589,37 @@ def graph_rank_ids(state: "Engine", query: str, k: int = 25) -> list[str]:
                         frontier.append(neighbour)
     elif intent == "compatibility":
         for product_id in product_seeds:
-            for neighbour in neighbours(graph, product_id, "COMPATIBLE_WITH", "both"):
-                if (graph.nodes[neighbour]["kind"] == "product"
-                        and graph.nodes[neighbour]["category"] != graph.nodes[product_id]["category"]):
-                    doc_ids.append(f"{neighbour}:desc")
+            for relation in ("COMPATIBLE_WITH", "SHARES_MOUNT_WITH"):
+                for neighbour in neighbours(graph, product_id, relation, "both"):
+                    if (graph.nodes[neighbour]["kind"] == "product"
+                            and graph.nodes[neighbour]["category"]
+                            != graph.nodes[product_id]["category"]):
+                        doc_ids.append(f"{neighbour}:desc")
     elif intent == "policy":
         for category in category_seeds:
             for policy in neighbours(graph, category, "GOVERNED_BY", "out"):
                 doc_ids.append(f"{policy}:policy")
+    elif intent == "manufacturer":
+        product_ids = set(product_seeds)
+        for brand in brand_seeds:
+            product_ids.update(neighbours(graph, brand, "MANUFACTURED_BY", "in"))
+        doc_ids.extend(f"{product_id}:desc" for product_id in sorted(product_ids))
+    elif intent == "supplier":
+        brands = set(brand_seeds)
+        for supplier in supplier_seeds:
+            brands.update(neighbours(graph, supplier, "SUPPLIED_BY", "in"))
+        for product_id in product_seeds:
+            brands.update(neighbours(graph, product_id, "MANUFACTURED_BY", "out"))
+        product_ids = set()
+        for brand in brands:
+            product_ids.update(neighbours(graph, brand, "MANUFACTURED_BY", "in"))
+        doc_ids.extend(f"{product_id}:desc" for product_id in sorted(product_ids))
+    elif intent == "category":
+        for category in category_seeds:
+            doc_ids.extend(
+                f"{product_id}:desc"
+                for product_id in neighbours(graph, category, "IN_CATEGORY", "in")
+            )
 
     ordered, seen_docs = [], set()
     for doc_id in doc_ids:
@@ -530,7 +663,7 @@ def intent_weights(query: str) -> dict[str, float]:
         weights["sparse"] = 1.7
         weights["dense"] = 0.8
     graph_intent = detect_graph_intent(query)
-    if graph_intent in ("compatibility", "successor"):
+    if graph_intent in ("compatibility", "successor", "manufacturer", "supplier", "category"):
         weights["graph"] = 1.8
         weights["dense"] = 0.8
         weights["sparse"] = 0.8
@@ -568,7 +701,7 @@ def hybrid_search(state: "Engine", query: str, k: int = 8,
                   methods: Iterable[str] = ("dense", "sparse", "graph", "policy")) -> pd.DataFrame:
     methods = set(methods)
     rankings: dict[str, list[str]] = {}
-    if "dense" in methods:
+    if "dense" in methods and state.embedding_available:
         rankings["dense"] = dense_rank_ids(state, query, 50)
     if "sparse" in methods:
         rankings["sparse"] = sparse_rank_ids(state, query, 50)
@@ -705,7 +838,8 @@ def split_sentences(text: str, min_len: int = 15, max_len: int = 320) -> list[st
     return out
 
 
-def score_sentences(query: str, context: list[dict]) -> pd.DataFrame:
+def score_sentences(query: str, context: list[dict],
+                    state: "Engine" | None = None) -> pd.DataFrame:
     rows = []
     for doc in context:
         for position, sentence in enumerate(split_sentences(doc["text"])):
@@ -715,9 +849,13 @@ def score_sentences(query: str, context: list[dict]) -> pd.DataFrame:
                                      "lexical", "attribute", "score"])
 
     frame = pd.DataFrame(rows)
-    sentence_vectors = embed_texts(frame["sentence"].tolist())
-    query_vector = embed_texts([query])[0]
-    frame["semantic"] = (sentence_vectors @ query_vector).round(4)
+    dense_available = state is None or state.embedding_available
+    if dense_available:
+        sentence_vectors = embed_texts(frame["sentence"].tolist())
+        query_vector = embed_texts([query])[0]
+        frame["semantic"] = (sentence_vectors @ query_vector).round(4)
+    else:
+        frame["semantic"] = 0.0
 
     query_terms = set(preprocess(query))
     frame["lexical"] = frame["sentence"].apply(
@@ -734,11 +872,17 @@ def score_sentences(query: str, context: list[dict]) -> pd.DataFrame:
             return min(1.0, hits / denom)
 
         frame["attribute"] = frame["sentence"].apply(attribute_hit)
-        frame["score"] = (0.45 * frame["semantic"] + 0.15 * frame["lexical"]
-                          + 0.40 * frame["attribute"]).round(4)
+        if dense_available:
+            frame["score"] = (0.45 * frame["semantic"] + 0.15 * frame["lexical"]
+                              + 0.40 * frame["attribute"]).round(4)
+        else:
+            frame["score"] = (0.60 * frame["lexical"] + 0.40 * frame["attribute"]).round(4)
     else:
         frame["attribute"] = 0.0
-        frame["score"] = (0.75 * frame["semantic"] + 0.25 * frame["lexical"]).round(4)
+        frame["score"] = (
+            0.75 * frame["semantic"] + 0.25 * frame["lexical"]
+            if dense_available else frame["lexical"]
+        ).round(4)
 
     frame["chunk_rank"] = (frame["doc_id"].str.split(":").str[1]
                            .map(CHUNK_PRIORITY).fillna(3))
@@ -842,7 +986,7 @@ def extractive_answer(state: "Engine", query: str, k: int = 6, max_sentences: in
     results, scoped_product = scope_to_named_product(state, query, results)
     context = build_context(state, results, max_docs=4,
                             dedupe="chunk" if scoped_product else "product")
-    scored = score_sentences(query, context)
+    scored = score_sentences(query, context, state)
 
     base = {
         "query": query, "scoped_to": scoped_product, "evidence": scored,
@@ -1013,8 +1157,9 @@ def _ndcg_at_k(ranked, relevant, k):
     return dcg / idcg if idcg else 0.0
 
 
-def evaluate(state: "Engine", retriever: str, k: int = 5) -> pd.DataFrame:
-    qrels = state.qrels
+def evaluate(state: "Engine", retriever: str, k: int = 5,
+             qrels: dict[str, tuple[str, set[str]]] | None = None) -> pd.DataFrame:
+    qrels = state.qrels if qrels is None else qrels
     rows = []
     for query, (intent, relevant) in qrels.items():
         if retriever == "semantic":
@@ -1037,8 +1182,12 @@ def evaluate(state: "Engine", retriever: str, k: int = 5) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def evaluate_all(state: "Engine", k: int = 5) -> pd.DataFrame:
-    frames = [evaluate(state, name, k) for name in ("semantic", "sparse", "graph", "hybrid")]
+def evaluate_all(state: "Engine", k: int = 5,
+                 qrels: dict[str, tuple[str, set[str]]] | None = None) -> pd.DataFrame:
+    methods = ["semantic", "sparse", "graph", "hybrid"]
+    if not state.embedding_available:
+        methods.remove("semantic")
+    frames = [evaluate(state, name, k, qrels) for name in methods]
     return pd.concat(frames, ignore_index=True)
 
 
@@ -1049,9 +1198,35 @@ class Engine:
     def __init__(self):
         self.products, self.reviews, self.policies, self.relations = load_frames()
         self.chunks = build_chunks(self.products, self.reviews, self.policies)
-        self.chunk_vecs, self.embedding_info = load_or_build_embeddings(self.chunks)
+        self.store = LocalStore()
+        self.embedding_error = None
+        if embeddings_disabled_by_environment():
+            self.embedding_available = False
+            self.embedding_error = "RAG_OFFLINE is enabled."
+            self.chunk_vecs = np.empty((len(self.chunks), 0), dtype=np.float32)
+            self.embedding_info = {"hash": corpus_hash(self.chunks), "source": "offline"}
+        else:
+            try:
+                get_embedder()
+                self.chunk_vecs, self.embedding_info = load_or_build_embeddings(self.chunks)
+                self.embedding_available = True
+            except (ImportError, OSError, RuntimeError) as error:
+                self.embedding_available = False
+                self.embedding_error = f"{type(error).__name__}: {error}"
+                self.chunk_vecs = np.empty((len(self.chunks), 0), dtype=np.float32)
+                self.embedding_info = {"hash": corpus_hash(self.chunks), "source": "unavailable"}
         self.bm25 = BM25Index(self.chunks["text"].tolist())
         self.graph = build_graph(self.products, self.policies, self.relations)
+        self.qrels = build_qrels(self)
+        for edge in self.store.list_custom_relations():
+            error = validate_graph_relation(self.graph, edge["source"], edge["target"],
+                                            edge["relation"])
+            if error:
+                raise ValueError(f"Saved local graph relation is invalid: {error}")
+            self.graph.add_edge(
+                edge["source"], edge["target"], key=edge["relation"],
+                relation=edge["relation"], weight=float(edge["weight"]), custom=True,
+            )
         self.product_lookup = [
             (row["product_id"], _squeeze(row["subcategory"]), _squeeze(row["sku"]))
             for _, row in self.products.iterrows()
@@ -1060,7 +1235,11 @@ class Engine:
                              for brand in self.products["brand"].unique()]
         self.category_lookup = [(f"CAT:{category}", _squeeze(category))
                                 for category in self.products["category"].unique()]
-        self.qrels = build_qrels(self)
+        self.supplier_lookup = [
+            (node, _squeeze(data.get("label", node)))
+            for node, data in self.graph.nodes(data=True)
+            if data.get("kind") == "supplier"
+        ]
 
     def stats(self) -> dict:
         return {
@@ -1075,23 +1254,63 @@ class Engine:
             "graph_edges": self.graph.number_of_edges(),
             "vocab": len(self.bm25.vocab),
             "avgdl": round(self.bm25.avgdl, 1),
+            "dense_available": self.embedding_available,
         }
 
 
 def search(state: Engine, method: str, query: str, k: int = 8,
            chunk_type: str | None = None, category: str | None = None,
            max_price: float | None = None) -> pd.DataFrame:
+    chunks_by_id = state.chunks.set_index("doc_id")
+
+    def eligible_ids(doc_ids: list[str]) -> list[str]:
+        eligible = []
+        for doc_id in doc_ids:
+            if doc_id not in chunks_by_id.index:
+                continue
+            row = chunks_by_id.loc[doc_id]
+            metadata = row["metadata"]
+            if chunk_type and row["chunk_type"] != chunk_type:
+                continue
+            if category and metadata.get("category") != category:
+                continue
+            if max_price is not None:
+                price = metadata.get("price_inr")
+                if metadata.get("product_id") is None or price is None or float(price) > max_price:
+                    continue
+            eligible.append(doc_id)
+        return eligible
+
     if method == "semantic":
-        return semantic_search(state, query, k=k, chunk_type=chunk_type,
-                               category=category, max_price=max_price)
+        if not state.embedding_available:
+            raise RuntimeError(state.embedding_error or "Dense retrieval is unavailable.")
+        frame = semantic_search(state, query, k=len(state.chunks), chunk_type=chunk_type,
+                                category=category, max_price=max_price)
+        allowed = set(eligible_ids(frame["doc_id"].tolist()))
+        return frame[frame["doc_id"].isin(allowed)].head(k).reset_index(drop=True)
     if method == "sparse":
-        frame = bm25_search(state, query, k=k * 3 if category or max_price else k,
-                            chunk_type=chunk_type)
-        return enrich(state, frame).head(k)
+        frame = bm25_search(state, query, k=len(state.chunks), chunk_type=chunk_type)
+        allowed = set(eligible_ids(frame["doc_id"].tolist()))
+        return enrich(state, frame[frame["doc_id"].isin(allowed)].head(k).reset_index(drop=True))
     if method == "graph":
-        ids = graph_rank_ids(state, query, k=k)
+        ids = eligible_ids(graph_rank_ids(state, query, k=len(state.chunks)))
         if not ids:
             return pd.DataFrame(columns=["doc_id", "title", "category", "price_inr", "chunk", "text"])
-        frame = pd.DataFrame({"doc_id": ids, "rrf_score": 1.0})
+        frame = pd.DataFrame({"doc_id": ids[:k], "rrf_score": 1.0})
         return enrich(state, frame)
-    return hybrid_search(state, query, k=k)
+
+    if not any((chunk_type, category, max_price is not None)):
+        return hybrid_search(state, query, k=k)
+
+    rankings = {
+        "dense": eligible_ids(dense_rank_ids(state, query, k=len(state.chunks))),
+        "sparse": eligible_ids(sparse_rank_ids(state, query, k=len(state.chunks))),
+    }
+    graph_ids = eligible_ids(graph_rank_ids(state, query, k=len(state.chunks)))
+    policy_ids = eligible_ids(policy_rank_ids(state, query, k=len(state.chunks)))
+    if graph_ids:
+        rankings["graph"] = graph_ids
+    if policy_ids:
+        rankings["policy"] = policy_ids
+    fused = rrf_fuse(rankings, weights=intent_weights(query), top_k=k)
+    return enrich(state, fused, source_ranks=True)

@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 
 import charts
+import graph_queries as gq
 import rag_core as rc
 import ui
 
@@ -111,6 +112,136 @@ def _policy(engine) -> None:
         st.code(f"Earbuds --GOVERNED_BY--> {row['title']}", language="text")
 
 
+def _multi_hop_query_builder(engine) -> None:
+    graph = engine.graph
+    labels = {
+        node: f"{data.get('label', node)} ({data.get('kind', 'unknown')}: {node})"
+        for node, data in graph.nodes(data=True)
+    }
+    node_options = sorted(graph.nodes, key=lambda node: labels[node].casefold())
+    relation_options = sorted({
+        data.get("relation", key)
+        for _, _, key, data in graph.edges(keys=True, data=True)
+    })
+    if not node_options or not relation_options:
+        st.info("The graph has no nodes or relations to query.")
+        return
+
+    default_start = _product_id_by_model(engine, "XPS 15 9530")
+    controls = st.columns([2, 1, 1])
+    start_node = controls[0].selectbox(
+        "Starting node", node_options, index=node_options.index(default_start),
+        format_func=lambda node: labels[node],
+        key="graph_query_start",
+    )
+    hops = controls[1].slider("Hops", 1, 3, 2, key="graph_query_hops")
+    direction_labels = {
+        "out": "Follow outgoing edges",
+        "in": "Follow incoming edges",
+        "both": "Follow either direction",
+    }
+    direction = controls[2].selectbox(
+        "Direction", list(direction_labels),
+        format_func=lambda value: direction_labels[value],
+        key="graph_query_direction",
+    )
+    chosen_relations = []
+    relation_cols = st.columns(hops)
+    for index in range(hops):
+        preferred = ("COMPATIBLE_WITH", "IN_CATEGORY")[min(index, 1)]
+        relation_index = (
+            relation_options.index(preferred) if preferred in relation_options else 0
+        )
+        chosen_relations.append(relation_cols[index].selectbox(
+            f"Hop {index + 1} relation",
+            relation_options,
+            index=relation_index,
+            key=f"graph_query_relation_{index + 1}",
+        ))
+
+    results, truncated = gq.run_multi_hop_query(
+        graph, start_node, chosen_relations, direction=direction
+    )
+    st.caption(
+        "The query follows only the selected relationship sequence; it does not execute "
+        "user-provided code or issue network requests."
+    )
+    if results.empty:
+        st.info("No paths match this starting node and relation sequence.")
+        return
+    st.dataframe(results.drop(columns=["node_id"]), hide_index=True, use_container_width=True)
+    if truncated:
+        st.warning("Showing the first 200 paths. Narrow the query to inspect fewer results.")
+
+
+def _local_graph_editor(engine) -> None:
+    st.markdown("#### Add a local graph relation")
+    relation = st.selectbox(
+        "Relation type",
+        sorted(rc.RELATION_ENDPOINT_KINDS),
+        key="local_relation_type",
+    )
+    source_kind, target_kind = rc.RELATION_ENDPOINT_KINDS[relation]
+    source_options = [
+        node for node, data in engine.graph.nodes(data=True)
+        if data.get("kind") == source_kind
+    ]
+    target_options = [
+        node for node, data in engine.graph.nodes(data=True)
+        if data.get("kind") == target_kind
+    ]
+    labels = {node: data.get("label", node) for node, data in engine.graph.nodes(data=True)}
+
+    with st.form("local_graph_relation_form"):
+        source = st.selectbox("Source node", source_options,
+                              format_func=lambda node: f"{labels[node]} ({node})")
+        target = st.selectbox("Target node", target_options,
+                              format_func=lambda node: f"{labels[node]} ({node})")
+        submitted = st.form_submit_button("Add relation")
+
+    if submitted:
+        error = rc.validate_graph_relation(engine.graph, source, target, relation)
+        if error:
+            st.error(error)
+        else:
+            rc.add_custom_relation(engine, source, target, relation)
+            st.success("Relation saved locally and added to the active graph.")
+            st.rerun()
+
+    custom_rows = [
+        {"source": source_id, "relation": edge_key, "target": target_id,
+         "source_label": labels.get(source_id, source_id),
+         "target_label": labels.get(target_id, target_id)}
+        for source_id, target_id, edge_key, data
+        in engine.graph.edges(keys=True, data=True)
+        if data.get("custom")
+    ]
+    if not custom_rows:
+        st.caption("No custom local relations have been added.")
+        return
+
+    custom_frame = pd.DataFrame(custom_rows)
+    st.dataframe(
+        custom_frame[["source_label", "relation", "target_label"]],
+        hide_index=True,
+        use_container_width=True,
+    )
+    selected = st.selectbox(
+        "Locally added relation to remove",
+        custom_frame.index.tolist(),
+        format_func=lambda index: (
+            f"{custom_frame.loc[index, 'source_label']} "
+            f"--{custom_frame.loc[index, 'relation']}--> "
+            f"{custom_frame.loc[index, 'target_label']}"
+        ),
+        key="local_relation_remove",
+    )
+    if st.button("Remove selected relation", key="remove_local_relation"):
+        row = custom_frame.loc[selected]
+        rc.delete_custom_relation(engine, row["source"], row["target"], row["relation"])
+        st.rerun()
+
+
 def render() -> None:
     engine = ui.get_engine()
     graph = engine.graph
@@ -213,3 +344,26 @@ def render() -> None:
         "Coverage is the graph's honest weakness: a missing edge is a silent failure. "
         "Vectors can improvise; a graph cannot."
     )
+    product_gaps, category_gaps = gq.graph_coverage(engine.products, graph)
+    gap_products, gap_categories = st.tabs(["Product relation gaps", "Policy coverage gaps"])
+    with gap_products:
+        if product_gaps.empty:
+            st.success("Every product has both compatibility and succession coverage.")
+        else:
+            st.warning(f"{len(product_gaps):,} products lack one or more relation types.")
+            st.dataframe(product_gaps, hide_index=True, use_container_width=True)
+    with gap_categories:
+        if category_gaps.empty:
+            st.success("Every category has a mapped policy.")
+        else:
+            st.warning(f"{len(category_gaps):,} categories have no mapped policy.")
+            st.dataframe(category_gaps, hide_index=True, use_container_width=True)
+
+    ui.divider("Multi-hop graph query builder")
+    _multi_hop_query_builder(engine)
+
+    ui.divider("Local graph editor and validation")
+    st.caption(
+        "Added edges are stored in the local SQLite database. Shipped CSV relations are not edited."
+    )
+    _local_graph_editor(engine)
